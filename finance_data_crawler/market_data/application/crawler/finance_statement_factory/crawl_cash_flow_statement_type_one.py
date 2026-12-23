@@ -10,58 +10,31 @@ class CrawlCashFlowStatementTypeOne(BasePlaywrightCrawler):
     def __init__(self, headless: bool = True) -> None:
         super().__init__(headless=headless)
 
-    async def scroll_page(self): #same with crawl balance sheet
-        plus_icon = self.page.locator(
-            "svg.lucide-plus, svg.lucide.lucide-plus, svg path[d='M12 5v14']"
+    async def scroll_page(self):
+        # FireAnt renders the statement as a collapsible tree and hides rows
+        # without data. Turn on "Hiện dòng trống" (show empty rows) FIRST so that
+        # every indicator is present in the DOM, then expand all collapsed
+        # sections (clicking the first collapsed node also reveals nested ones).
+        show_empty_rows = self.page.get_by_role("switch", name="Hiện dòng trống").first
+        try:
+            await show_empty_rows.wait_for(state="visible", timeout=3000)
+            if await show_empty_rows.get_attribute("aria-checked") != "true":
+                await show_empty_rows.click()
+                await self.page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+        collapsed = self.page.locator(
+            'table.border-separate tbody td:first-child button[aria-expanded="false"]'
         )
-
-        class_like_button = self.page.locator(
-            'button[class*="inline-flex"][class*="items-center"][class*="justify-center"]'
-            '[class*="h-7"][class*="px-2"][class*="rounded-lg"]:not([disabled]), '
-            '[role="button"][class*="inline-flex"][class*="items-center"][class*="justify-center"]'
-            '[class*="h-7"][class*="px-2"][class*="rounded-lg"]:not([aria-disabled="true"])'
-        )
-
-        click_targets = class_like_button.filter(has=plus_icon)
-        if await click_targets.count() == 0:
-            click_targets = self.page.locator(
-                'button:has(svg.lucide-plus), [role="button"]:has(svg.lucide-plus), a:has(svg.lucide-plus), '
-                'button:has(svg.lucide.lucide-plus), [role="button"]:has(svg.lucide.lucide-plus), a:has(svg.lucide.lucide-plus), '
-                'button:has(svg path[d="M12 5v14"]), [role="button"]:has(svg path[d="M12 5v14"]), a:has(svg path[d="M12 5v14"])'
-            )
-
-        for _ in range(self.scroll_limit):
-            handles = await click_targets.element_handles()
-            if not handles:
+        for _ in range(100):
+            if await collapsed.count() == 0:
                 break
-
-            for handle in handles:
-                try:
-                    try:
-                        await handle.scroll_into_view_if_needed()
-                    except Exception:
-                        pass
-
-                    try:
-                        await handle.click(timeout=1500)
-                    except Exception:
-                        try:
-                            await handle.click(timeout=1500, force=True)
-                        except Exception:
-                            await self.page.evaluate(
-                                """(el) => {
-                                    if (!el) return;
-                                    el.click?.();
-                                    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                                }""",
-                                handle,
-                            )
-                    await self.page.wait_for_timeout(150)
-                except Exception:
-                    continue
-
-            await self.page.evaluate("window.scrollTo(0, document.body.scrollHeight);")
-            await self.page.wait_for_timeout(500)
+            try:
+                await collapsed.first.click(timeout=1500)
+            except Exception:
+                break
+            await self.page.wait_for_timeout(100)
 
         await self.page.evaluate("window.scrollTo(0, document.body.scrollHeight);")
         await self.page.wait_for_timeout(500)
@@ -74,15 +47,21 @@ class CrawlCashFlowStatementTypeOne(BasePlaywrightCrawler):
             return value
 
         if isinstance(value, str):
-            if "," in value:
-                return int(value.replace(",", ""))
-            if value == "":
+            cleaned = value.strip()
+            # FireAnt uses typographic dashes for empty/negative cells: the
+            # unicode minus sign "−" (U+2212) plus en/em dashes. Normalise them
+            # to the ASCII hyphen so int()/float() can parse negative numbers.
+            cleaned = cleaned.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+            if cleaned in ("", "-"):
                 return 0
-            else:
-                try:
-                    return int(value)
-                except:
-                    return value
+
+            # FireAnt renders numbers in Vietnamese locale: "." as the thousands
+            # separator and "," as the decimal separator (e.g. "83.994.558").
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+            try:
+                return int(float(cleaned))
+            except ValueError:
+                return value
         else:
             raise ValueError(f"Expected str or int, got {type(value)}")
 
@@ -123,9 +102,24 @@ class CrawlCashFlowStatementTypeOne(BasePlaywrightCrawler):
         await bao_cao_tai_chinh_tab.click()
         await self.page.wait_for_timeout(1000)
 
-        bao_cao_luu_chuyen_tien_te_tag = self.page.get_by_role("tab", name="LCTT gián tiếp").first
+        # The new UI defaults to yearly data; switch to quarters.
+        quy_tab = self.page.get_by_role("tab", name="Quý", exact=True).first
+        await quy_tab.wait_for(state="visible", timeout=5000)
+        await quy_tab.click()
+        await self.page.wait_for_timeout(1000)
+
+        bao_cao_luu_chuyen_tien_te_tag = self.page.get_by_role(
+            "tab", name="Lưu chuyển tiền tệ", exact=True
+        ).first
         await bao_cao_luu_chuyen_tien_te_tag.wait_for(state="visible", timeout=5000)
         await bao_cao_luu_chuyen_tien_te_tag.click()
+        await self.page.wait_for_timeout(1000)
+
+        # The new UI defaults to billions ("Tỷ"); the stored unit is millions
+        # ("Triệu"), so switch to keep the same scale as before.
+        trieu_tab = self.page.get_by_role("tab", name="Triệu", exact=True).first
+        await trieu_tab.wait_for(state="visible", timeout=5000)
+        await trieu_tab.click()
         await self.page.wait_for_timeout(1000)
 
     def _map_keys(self, items: list[dict[str, Any]]) -> None:
@@ -209,28 +203,32 @@ class CrawlCashFlowStatementTypeOne(BasePlaywrightCrawler):
         await self._open_financial_statement()
         await self.scroll_page()
 
-        await self.page.wait_for_selector("table.border-collapse")
+        await self.page.wait_for_selector("table.border-separate")
         html_content = await self.page.content()
 
         soup = BeautifulSoup(html_content, "html.parser")
-        table = soup.find("table", class_=lambda x: x and "border-collapse" in x)
+        table = soup.find("table", class_=lambda x: x and "border-separate" in x)
         if not table:
             print("Không tìm thấy bảng dữ liệu!")
             raise ValueError("Không tìm thấy bảng dữ liệu!")
 
         stock_id = link.split("/")[-1]
 
-        quarters: list[str] = []
+        # The header is ["Khoản mục", "", "Q1/2026", "Q2/2026", ..., "± cùng kỳ"];
+        # keep the column index of every quarter so that values are read from the
+        # matching cell regardless of the extra leading/trailing columns.
+        quarter_columns: list[tuple[int, str, int]] = []
         header_cells = table.find("thead").find_all("th")
-        for th in header_cells:
+        for column_index, th in enumerate(header_cells):
             text = th.get_text(strip=True)
-            if text.startswith("Q"):
-                quarters.append(text)
+            if not text.startswith("Q"):
+                continue
+            quarter, year = text.replace("/", " ").split()
+            quarter_columns.append((column_index, quarter, int(year)))
 
-        quarter_keys: list[tuple[str, int, str]] = []
-        for q in quarters:
-            quarter, year = q.split(" ")
-            quarter_keys.append((stock_id, int(year), quarter))
+        quarter_keys: list[tuple[str, int, str]] = [
+            (stock_id, year, quarter) for _, quarter, year in quarter_columns
+        ]
 
         data_by_quarter: dict[tuple[str, int, str], dict[str, Any]] = {
             (sid, year, quarter): {"stock_id": sid, "year": year, "quarter": quarter}
@@ -240,13 +238,14 @@ class CrawlCashFlowStatementTypeOne(BasePlaywrightCrawler):
         rows = table.find("tbody").find_all("tr")
         for row in rows:
             cells = row.find_all("td")
-            values_start = len(cells) - len(quarters)
-            if values_start <= 0:
+            if not quarter_columns or len(cells) <= quarter_columns[-1][0]:
                 continue
 
             indicator_name_raw = cells[0].get_text(" ", strip=True)
             indicator_name_raw = " ".join(indicator_name_raw.split())
             indicator_name = indicator_name_raw.lstrip("-+ ").rstrip()
+            if not indicator_name:
+                continue
 
             unique_indicator_name = indicator_name
             if quarter_keys:
@@ -258,15 +257,13 @@ class CrawlCashFlowStatementTypeOne(BasePlaywrightCrawler):
                         suffix += 1
                     unique_indicator_name = f"{indicator_name} ({suffix})"
 
-            for index in range(len(quarters)):
-                value_cell = cells[values_start + index]
-                value = value_cell.get_text(strip=True)
-
-                sid, year, quarter = quarter_keys[index]
+            for column_index, quarter, year in quarter_columns:
+                value = cells[column_index].get_text(strip=True)
+                sid = stock_id
                 data_by_quarter[(sid, year, quarter)][unique_indicator_name] = value
 
         final_result = [data_by_quarter[key] for key in quarter_keys]
-        self._remove_blank_data(final_result, ["TÀI SẢN", "NGUỒN VỐN", "I. Lưu chuyển tiền từ hoạt động kinh doanh", "II. Lưu chuyển tiền từ hoạt động đầu tư", "III. Lưu chuyển tiền từ hoạt động tài chính", "III. Lưu chuyển tiền từ hoạt động tài chính"])
+        self._remove_blank_data(final_result, ["I. Lưu chuyển tiền từ hoạt động kinh doanh", "II. Lưu chuyển tiền từ hoạt động đầu tư", "III. Lưu chuyển tiền từ hoạt động tài chính"])
         self._map_keys(final_result)
         return final_result
 
