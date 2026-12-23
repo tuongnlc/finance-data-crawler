@@ -2,7 +2,6 @@ from finance_data_crawler.shared.application.crawler.base import BasePlaywrightC
 from typing import Any, Callable, ClassVar, TypeVar
 from bs4 import BeautifulSoup
 from typing import Any, AsyncIterator
-import re
 
 TProduct = TypeVar("TProduct", bound=BasePlaywrightCrawler)
 
@@ -21,15 +20,23 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
             return value
 
         if isinstance(value, str):
-            if "," in value:
-                return float(value.replace(",", ""))
-            if value == "":
+            cleaned = value.strip()
+            # FireAnt decorates some ratio cells with trend arrows and a percent
+            # sign (e.g. "5,86%▲"); strip them before parsing the number.
+            cleaned = cleaned.replace("▲", "").replace("▼", "").replace("%", "").strip()
+            # Empty cells use typographic dashes: the unicode minus sign "−"
+            # (U+2212) plus en/em dashes. Normalise them to the ASCII hyphen.
+            cleaned = cleaned.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+            if cleaned in ("", "-"):
                 return 0
-            else:
-                try:
-                    return float(value)
-                except:
-                    return value
+
+            # FireAnt renders numbers in Vietnamese locale: "." as the thousands
+            # separator and "," as the decimal separator (e.g. "7.578").
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+            try:
+                return float(cleaned)
+            except ValueError:
+                return value
         else:
             raise ValueError(f"Expected str or float, got {type(value)}")
 
@@ -47,9 +54,15 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
         await tai_chinh_tab.click()
         await self.page.wait_for_timeout(1000)
 
-        can_doi_ke_toan_tag = self.page.get_by_role("tab", name="Chỉ tiêu tài chính").first
-        await can_doi_ke_toan_tag.wait_for(state="visible", timeout=5000)
-        await can_doi_ke_toan_tag.click()
+        chi_so_tai_chinh_tab = self.page.get_by_role("tab", name="Chỉ số tài chính", exact=True).first
+        await chi_so_tai_chinh_tab.wait_for(state="visible", timeout=5000)
+        await chi_so_tai_chinh_tab.click()
+        await self.page.wait_for_timeout(1000)
+
+        # The new UI defaults to yearly data; switch to quarters.
+        quy_tab = self.page.get_by_role("tab", name="Quý", exact=True).first
+        await quy_tab.wait_for(state="visible", timeout=5000)
+        await quy_tab.click()
         await self.page.wait_for_timeout(1000)
 
     def _map_keys(self, items: list[dict[str, Any]]) -> None:
@@ -64,18 +77,18 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
             "P/S": "p_s",
             "P/B": "p_b",
             "EPS": "eps",
-            "Tỷ lệ lãi ròng (%)": "net_profit_margin",
-            "Tỷ lệ lãi gộp (%)": "gross_profit_margin",
-            "Tỷ lệ EBIT (%)": "ebit_margin",
-            "Tỷ lệ lãi từ HĐKD (%)": "operating_profit_margin",
+            "Tỷ lệ lãi ròng": "net_profit_margin",
+            "Tỷ lệ lãi gộp": "gross_profit_margin",
+            "Tỷ lệ EBIT": "ebit_margin",
+            "Tỷ lệ lãi từ HĐKD": "operating_profit_margin",
             "Thanh toán hiện hành": "current_ratio",
             "Thanh toán nhanh": "quick_ratio",
             "Thanh toán lãi vay": "interest_coverage_ratio",
             "Nợ/VCSH": "debt_to_equity",
-            "ROA (%)": "roa",
-            "ROE (%)": "roe",
-            "ROIC (%)": "roic",
-            "ROCE (%)": "roce",
+            "ROA": "roa",
+            "ROE": "roe",
+            "ROIC Lợi nhuận trên vốn đầu tư": "roic",
+            "ROCE Lợi nhuận trên vốn sử dụng": "roce",
             "Vòng quay tổng TS": "total_asset_turnover",
             "Vòng quay HTK": "inventory_turnover",
             "Vòng quay các KPT": "receivables_turnover",
@@ -87,6 +100,16 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
                 if key in item and key != value:
                     item[value] = item.pop(key)
 
+    @staticmethod
+    def _parse_quarter_label(label: str) -> tuple[str, int]:
+        # Header labels look like "Q2/26" (2-digit year); older UI used a
+        # 4-digit year, so handle both.
+        quarter, year_text = label.split("/")
+        year = int(year_text)
+        if year < 100:
+            year += 2000
+        return quarter, year
+
     async def _extract_single_link(self, link: str) -> list[dict[str, Any]]:
         await self.page.goto(link, wait_until="domcontentloaded", timeout=self.navigation_timeout_ms)
         await self.page.wait_for_timeout(2000)
@@ -94,11 +117,11 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
         await self._close_popup()
         await self._open_financial_statement()
 
-        await self.page.wait_for_selector("table.border-collapse")
+        await self.page.wait_for_selector("table.border-separate")
         html_content = await self.page.content()
 
         soup = BeautifulSoup(html_content, "html.parser")
-        tables = soup.select("table.border-collapse")
+        tables = soup.select("table.border-separate")
         target_tables: list[Any] = []
         for candidate in tables:
             thead = candidate.find("thead")
@@ -114,8 +137,11 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
 
         stock_id = link.split("/")[-1]
 
-        quarter_labels: list[str] = []
+        # Keep the column index of every quarter column: the new header adds
+        # leading "Hiện tại"/"Ngành" columns and a trailing trend column, so the
+        # quarter values are not necessarily the last cells of a row.
         quarter_label_to_key: dict[str, tuple[str, int, str]] = {}
+        quarter_labels: list[str] = []
         for table in target_tables:
             header_cells = table.find("thead").find_all("th")
             for th in header_cells:
@@ -124,9 +150,8 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
                     continue
                 if label in quarter_label_to_key:
                     continue
-                quarter, year = label.split("/")
-                key = (stock_id, int(year), quarter)
-                quarter_label_to_key[label] = key
+                quarter, year = self._parse_quarter_label(label)
+                quarter_label_to_key[label] = (stock_id, year, quarter)
                 quarter_labels.append(label)
 
         quarter_keys = [quarter_label_to_key[label] for label in quarter_labels]
@@ -138,28 +163,28 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
 
         representative_key = quarter_keys[0] if quarter_keys else None
         for table in target_tables:
-            table_quarters: list[str] = []
             header_cells = table.find("thead").find_all("th")
-            for th in header_cells:
+            quarter_columns: list[tuple[int, str]] = []
+            for column_index, th in enumerate(header_cells):
                 label = th.get_text(strip=True)
                 if label.startswith("Q"):
-                    table_quarters.append(label)
+                    quarter_columns.append((column_index, label))
 
             tbody = table.find("tbody")
-            if not tbody:
+            if not tbody or not quarter_columns:
                 continue
 
             rows = tbody.find_all("tr")
             for row in rows:
                 cells = row.find_all("td")
-                values_start = len(cells) - len(table_quarters)
-                if values_start <= 0:
+                if len(cells) <= quarter_columns[-1][0]:
                     continue
 
                 indicator_name_raw = cells[0].get_text(" ", strip=True)
                 indicator_name_raw = " ".join(indicator_name_raw.split())
                 indicator_name = indicator_name_raw.lstrip("-+ ").rstrip()
-                indicator_name = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", indicator_name).strip()
+                if not indicator_name:
+                    continue
 
                 unique_indicator_name = indicator_name
                 if representative_key:
@@ -170,12 +195,11 @@ class CrawlFinancialStatisticsOverviewTypeOne(BasePlaywrightCrawler):
                             suffix += 1
                         unique_indicator_name = f"{indicator_name} ({suffix})"
 
-                for index, label in enumerate(table_quarters):
+                for column_index, label in quarter_columns:
                     quarter_key = quarter_label_to_key.get(label)
                     if not quarter_key:
                         continue
-                    value_cell = cells[values_start + index]
-                    value = value_cell.get_text(strip=True)
+                    value = cells[column_index].get_text(strip=True)
                     data_by_quarter[quarter_key][unique_indicator_name] = value
 
         final_result = [data_by_quarter[key] for key in quarter_keys]
